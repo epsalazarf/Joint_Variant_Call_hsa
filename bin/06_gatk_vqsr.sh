@@ -294,6 +294,11 @@ stage_model() {
   [[ "$PLOTS" == true ]] && plot=(--rscript-file "$MODEL/${PREFIX}.$tag.plots.R")
 
   local rtmp="$MODEL/${PREFIX}.$tag.recal.tmp.vcf.gz" ttmp="$MODEL/${PREFIX}.$tag.tmp.tranches" mg ok=false
+  # GATK's own messages for "the model could not be fitted with this many
+  # clusters". Only these retry with fewer; any other failure (out of memory,
+  # bad input, a missing file) stops here so a simpler model never hides it.
+  local fit_fail='failed to converge|NaN LOD value assigned|Error during clustering|No data found\.|insufficient variance'
+  local alog="$SCRATCH_BASE/varrecal.$tag.log"
   for mg in $gaussians; do
     echo; echo "<START> VariantRecalibrator $mode  --max-gaussians $mg  ($(date))"
     rm -f "$rtmp" "$rtmp.tbi" "$ttmp"
@@ -303,11 +308,16 @@ stage_model() {
          --trust-all-polymorphic -mode "$mode" --max-gaussians "$mg" \
          "${an[@]}" "${tr[@]}" "${res[@]}" "${plot[@]+"${plot[@]}"}" \
          --create-output-variant-index true \
-         --output "$rtmp" --tranches-file "$ttmp"; then
+         --output "$rtmp" --tranches-file "$ttmp" 2>&1 | tee "$alog"; then
       { set +o xtrace; } 2>/dev/null; ok=true; break
     fi
     { set +o xtrace; } 2>/dev/null
-    echo "[!]  VariantRecalibrator $mode failed with --max-gaussians $mg (too few sites per cluster?) — trying fewer"
+    if ! grep -qE "$fit_fail" "$alog"; then
+      echo "<ERROR> VariantRecalibrator $mode failed with --max-gaussians $mg, and not because the model could not be"
+      echo "        fitted — not retrying with fewer clusters. Check the error above (out of memory? bad input?)."
+      exit 1
+    fi
+    echo "[!]  VariantRecalibrator $mode could not fit $mg clusters ($(grep -oE "$fit_fail" "$alog" | head -1)) — trying fewer"
   done
   [[ "$ok" == true ]] || { echo "<ERROR> VariantRecalibrator $mode failed for every --max-gaussians in: $gaussians"; exit 1; }
   bgzf_complete "$rtmp" && [[ -s "$rtmp.tbi" && -s "$ttmp" ]] || { echo "<ERROR> recal/tranches incomplete: $rtmp"; exit 1; }

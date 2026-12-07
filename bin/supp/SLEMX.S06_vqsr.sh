@@ -41,14 +41,16 @@ OUTPUT_ROOT="/mnt/data/amedina/esalazarf/SLEmx_JVC"
 TAG="slemx"
 DATA_GROUP="amedina"
 AUTOSOMES="chr1 chr2 chr3 chr4 chr5 chr6 chr7 chr8 chr9 chr10 chr11 chr12 chr13 chr14 chr15 chr16 chr17 chr18 chr19 chr20 chr21 chr22"
-# Resources (first guesses — no measurement yet; check sacct after the chr22
-# test and after the real run). prep/apply stream the VCF: little memory.
-# VariantRecalibrator holds every site of its type in the Java heap: ~18M SNPs
-# genome-wide for 164 samples -> large heap. defq has no time limit.
+# Resources, measured on the SLEmx run (164 samples, 22 autosomes, jobs
+# 481756-59, 2026-11-26): prep peak 5.1G / 2:28, apply peak 7.0G / 5:16 (both
+# grow with chromosome size), SNP model (17.4M SNPs) 41.0G / 1:54, INDEL model
+# (4.1M indels) 32.0G = its whole 32G request / 1:29 -> raised to 48G.
+# VariantRecalibrator holds every site of its type in memory: scale these with
+# the cohort's site count. defq has no time limit.
 PREP_MEM="12G";  PREP_JAVA="6G";  PREP_HOURS=12
 APPLY_MEM="12G"; APPLY_JAVA="6G"; APPLY_HOURS=12
 SNP_MEM="64G";   SNP_JAVA="56G";  SNP_HOURS=72
-INDEL_MEM="32G"; INDEL_JAVA="26G"; INDEL_HOURS=48
+INDEL_MEM="48G"; INDEL_JAVA="40G"; INDEL_HOURS=48
 HF_MEM="12G";    HF_JAVA="6G";    HF_HOURS=12
 # <\CONFIG> -----------------------------------------------------------------
 
