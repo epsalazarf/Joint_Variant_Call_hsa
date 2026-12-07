@@ -148,7 +148,7 @@ if [[ "$MODE" == report ]]; then
     echo "[i]  SNP Ti/Tv (known/novel) at the filter tranche: novel ~2.0-2.1 is good for WGS; Ti/Tv does not apply to indels."
   fi
   echo; printf '  %-6s %10s %10s %6s  %s\n' chrom records PASS %PASS "top filters"
-  tot=0; totp=0
+  tot=0; totp=0; levels=""
   for c in $CHROMS; do
     f="$(final_vcf "$c")"
     if ! vcf_done "$f"; then printf '  %-6s %10s\n' "$c" "-"; continue; fi
@@ -159,8 +159,16 @@ if [[ "$MODE" == report ]]; then
     top=$(awk '/^\[i\]  FILTER:/ {f=1; next} f && /^ +[0-9]+  / && $2!="PASS" {printf "%s%s %s", (k++?", ":""), $2, $1} f && !/^ +[0-9]/ {f=0}' "$log" | cut -c1-70)
     printf '  %-6s %10s %10s %5s%%  %s\n' "$c" "$n" "${p:-0}" "$(awk -v a="${p:-0}" -v b="$n" 'BEGIN{printf "%.1f", b ? 100*a/b : 0}')" "$top"
     tot=$((tot + n)); totp=$((totp + ${p:-0}))
+    lv=$(awk '/^\[i\]  Levels/ {print "INDEL " $5 " / SNP " $7}' "$log" | tail -1)
+    case "|$levels|" in *"|${lv:-?}|"*) ;; *) levels="${levels:+$levels|}${lv:-?}" ;; esac
   done
   echo "  total  $(printf '%10s %10s' "$tot" "$totp")"
+  if [[ "$METHOD" == vqsr ]]; then
+    case "$levels" in
+      *"|"*) echo "[!]  MIXED filter levels across chromosomes: ${levels//|/; } — re-run apply so all match." ;;
+      ?*)    echo "[i]  Filter levels (truth sensitivity): $levels" ;;
+    esac
+  fi
   exit 0
 fi
 

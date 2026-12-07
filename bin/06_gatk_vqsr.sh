@@ -35,7 +35,10 @@
 #   VQSR_PREFIX       file prefix, input and output        (default: cohort)
 #   VQSR_CHROMS       chromosomes the model trains on      (default: chr1..chr22)
 #                     `apply` refuses a chromosome that was not in the model.
-#   VQSR_SNP_LEVEL    SNP truth-sensitivity filter level   (default 99.7)
+#   VQSR_SNP_LEVEL    SNP truth-sensitivity filter level   (default 99.8 — what the
+#                     Broad WGS JointGenotyping inputs give in practice: level
+#                     99.7 with no 99.7 tranche cuts at 99.8. Chosen for SLEmx
+#                     2026-12-07: the 99.7-99.8 slice is mostly real SNPs.)
 #   VQSR_INDEL_LEVEL  INDEL truth-sensitivity level        (default 99.0)
 #   VQSR_SNP_GAUSSIANS / VQSR_INDEL_GAUSSIANS
 #                     --max-gaussians tried in order until the model converges
@@ -76,7 +79,7 @@ script_timestamp=$(date +%s)
 PREFIX="${VQSR_PREFIX:-cohort}"
 MODEL_CHROMS="${VQSR_CHROMS:-chr1 chr2 chr3 chr4 chr5 chr6 chr7 chr8 chr9 chr10 chr11 chr12 chr13 chr14 chr15 chr16 chr17 chr18 chr19 chr20 chr21 chr22}"
 MODEL_CHROMS="$(echo "$MODEL_CHROMS" | tr ',' ' ' | xargs)"
-SNP_LEVEL="${VQSR_SNP_LEVEL:-99.7}"
+SNP_LEVEL="${VQSR_SNP_LEVEL:-99.8}"
 INDEL_LEVEL="${VQSR_INDEL_LEVEL:-99.0}"
 SNP_GAUSSIANS="${VQSR_SNP_GAUSSIANS:-6 4 2}"
 INDEL_GAUSSIANS="${VQSR_INDEL_GAUSSIANS:-4 2 1}"
@@ -274,8 +277,9 @@ stage_model() {
          --resource:1000G,known=false,training=true,truth=false,prior=10 "$(bundle_file 1000G_phase1.snps.high_confidence.hg38)"
          --resource:dbsnp,known=true,training=false,truth=false,prior=7 "$dbsnp")
     an=(-an QD -an MQRankSum -an ReadPosRankSum -an FS -an MQ -an SOR -an DP)
-    # Broad WDL list + 99.7: ApplyVQSR cuts at the lowest tranche >= the level,
-    # so without a tranche AT the level the real cut is the next one up (99.8).
+    # Broad WDL list + 99.7. ApplyVQSR cuts at the lowest tranche >= the level,
+    # so the level itself is always added: without a tranche AT the level the
+    # real cut would silently be the next one up.
     tlist="100.0 99.95 99.9 99.8 99.7 99.6 99.5 99.4 99.3 99.0 98.0 97.0 90.0"
     case " $tlist " in *" $SNP_LEVEL "*) ;; *) tlist="$tlist $SNP_LEVEL" ;; esac
     for x in $tlist; do tr+=(-tranche "$x"); done
