@@ -46,9 +46,14 @@
 #                          person: ~1 same person, ~0.5 1st degree.
 #                 ibs0_pct opposite homozygotes (0/0 vs 1/1): ~0 for the same
 #                          person and for parent/child, higher for siblings.
-#               There are no identical twins in these cohorts, so a pair at
-#               kinship >= 0.354 is labelled DUPLICATE (one person, two IDs) and
+#               There are no identical twins in these cohorts, so a pair with
+#               het_conc >= 0.8 is labelled DUPLICATE (one person, two IDs) and
 #               listed first in the report; duplicate_of names them per sample.
+#               het_conc separates duplicates at any depth. Degrees (1st-3rd)
+#               are given only when BOTH samples call >= 60% of their hets
+#               (het_call_rate); below that (~3-4X) hard calls are too noisy
+#               and the pair is "low-depth" (duplicates still found). The report
+#               ends with a self-check: median kinship of graded pairs ~0.
 #               Confirm a pair with bin/supp/IDCHECK.gvcf_pair_concordance.sh.
 #
 #               PCA: the same SNPs thinned to one per 100 kb, minus long-LD
@@ -98,6 +103,10 @@ PCA_THIN_BP=100000                # PCA uses one SNP per 100 kb of that table
 PCA_EXCLUDE="chr6:25000000-34000000 chr8:8000000-12500000 chr17:45400000-46800000"
 KIN_RELATED="0.0884"              # kinship >= this (2nd degree or closer): one of the pair leaves the PCA
 KIN_REPORT="0.0442"               # kinship >= this (3rd degree or closer): listed in kinship.related.tsv
+KIN_DUP_CONC="0.8"                # het_conc >= this -> DUPLICATE (robust at any depth; relatives stay <= ~0.6)
+KIN_MIN_Q="0.6"                   # degrees only for pairs where BOTH samples call >= 60% of their hets:
+                                  # below that (~3-4X) the correction is not reliable (2026-12-08: it
+                                  # gave false 1st/2nd-degree pairs among the 3.4X Q samples)
 R_MODULE="r/4.4.1"                # as in config.yaml remote: modules
 # Measured 2026-12-08 (jobs 491853/491880, 164 samples): stats 18 s - 1:49 per
 # chromosome, peak 1.9G; aggregate 9 s, 0.3G (before kinship, which holds the
@@ -122,7 +131,7 @@ while [ $# -gt 0 ]; do
     --worker)    MODE="worker"; TASK="${2:?--worker needs a task index}"; shift 2 ;;
     --out)       OUTPUT_ROOT="${2:?--out needs a directory}"; shift 2 ;;
     --batches)   BATCHES_FILE="${2:?--batches needs a file}"; shift 2 ;;
-    -h|--help)   sed -n '4,80p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)   sed -n '4,85p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *)           echo "[X]  unknown argument: $1  (--help)"; exit 2 ;;
   esac
 done
@@ -279,7 +288,7 @@ print_summary() {
     echo "[i]  Kinship (KING-robust, $(info n_kin_snps) SNPs, corrected for missed hets): pairs at 3rd degree or closer  ->  $KIN_REL_TSV"
     awk -F'\t' 'NR==1 {for (i=1;i<=NF;i++) c[$i]=i; next} {n[$c["degree"]]++} END {printf "     "; for (d in n) printf "%s: %d   ", d, n[d]; print ""}' "$KIN_REL_TSV"
     awk -F'\t' -v OFS='\t' "$cols"' $c["degree"]!="DUPLICATE" '"$row" "$KIN_REL_TSV" \
-      | head -61 | column -t -s $'\t' | sed 's/^/     /'
+      | awk 'NR <= 61' | column -t -s $'\t' | sed 's/^/     /'
     (( $(wc -l < "$KIN_REL_TSV") - nd > 61 )) && echo "     ... (first 60 shown)"
     echo "[i]  kinship = corrected for each sample's missed hets (raw = plain KING-robust, lower at low depth)."
     echo "     ~0.5 same person, ~0.25 1st degree, ~0.125 2nd, ~0.06 3rd. het_conc ~1 same person, ~0.5 1st degree."
@@ -287,10 +296,17 @@ print_summary() {
   elif [[ -s "$KP_INFO" ]]; then
     echo; echo "[i]  Kinship ($(info n_kin_snps) SNPs): no pair at 3rd degree or closer."
   fi
+  if [[ -s "$KP_INFO" ]]; then
+    echo "[i]  Kinship self-check:"
+    echo "     graded pairs (both samples call >= ${KIN_MIN_Q} of hets): $(info n_pairs_graded), median kinship $(info med_kin_graded)  (should be ~0)"
+    echo "     low-depth pairs (not graded, duplicates only)       : $(info n_pairs_lowdepth), median kinship $(info med_kin_lowdepth)"
+    echo "     $(info n_lowq_samples) sample(s) call < ${KIN_MIN_Q} of their hets: their relatives cannot be graded from hard calls."
+    echo "     pairs with het_conc 0.6-${KIN_DUP_CONC} (between relatives and duplicates): $(info n_conc_gap)  (should be ~0)"
+  fi
   if [[ -s "$QC/${TAG}.pca.eigen.tsv" ]]; then
     echo
     echo "[i]  PCA ($(info n_pca_snps) SNPs) on $(info n_unrelated) unrelated samples, $(info n_projected) projected  ->  $QC/${TAG}.pca.pdf"
-    column -t -s $'\t' "$QC/${TAG}.pca.eigen.tsv" | head -7 | sed 's/^/     /'
+    awk 'NR <= 7' "$QC/${TAG}.pca.eigen.tsv" | column -t -s $'\t' | sed 's/^/     /'
     echo "[i]  R^2 = share of the PC explained by batch (unrelated samples). > ~0.2 on a top PC:"
     echo "     look at the plot — batch effect or a different population."
   else
@@ -374,6 +390,7 @@ if [[ "$MODE" == aggregate ]]; then
 args <- commandArgs(TRUE); qc <- args[1]; tag <- args[2]; chroms <- strsplit(args[3], " ")[[1]]; qtab <- args[4]
 thin  <- as.numeric(Sys.getenv("SQC_PCA_THIN")); excl <- strsplit(Sys.getenv("SQC_PCA_EXCL"), " ")[[1]]
 k_rel <- as.numeric(Sys.getenv("SQC_KIN_REL")); k_rep <- as.numeric(Sys.getenv("SQC_KIN_REP"))
+k_dup <- as.numeric(Sys.getenv("SQC_KIN_DUP")); k_minq <- as.numeric(Sys.getenv("SQC_KIN_MINQ"))
 out <- function(x) file.path(qc, paste0(tag, x))
 smp <- readLines(file.path(qc, ".vcf_samples.txt")); N <- length(smp)
 sb  <- read.delim(file.path(qc, paste0(tag, ".sample_batches.tsv")), header = FALSE, colClasses = "character")
@@ -423,24 +440,40 @@ kadj <- (HH / (Qr * Qc) - 2 * I0c) / (HM / Qr + t(HM) / Qc)
 # het_conc: shared hets / shared hets expected if they were the same person
 # (~1 duplicate, ~0.5 parent/child or siblings, ~0.4 unrelated).
 conc <- 2 * HH / (HM * Qc + t(HM) * Qr)
-diag(kin) <- NA; diag(kadj) <- NA
-# No identical twins in these cohorts: duplicate level = one person under two IDs.
-degree <- function(k) ifelse(k >= 0.354, "DUPLICATE", ifelse(k >= 0.177, "1st", ifelse(k >= 0.0884, "2nd", ifelse(k >= 0.0442, "3rd", "unrel"))))
+diag(kin) <- NA; diag(kadj) <- NA; diag(conc) <- NA
+# No identical twins in these cohorts: a duplicate = one person under two IDs.
+# Duplicates by het_conc, which holds at any depth. Degrees (from the
+# corrected kinship) only where both samples call >= k_minq of their hets:
+# at ~3-4X the correction amplifies genotype errors 2-3x and is not reliable.
+Dm  <- !is.na(conc) & conc >= k_dup
+OKq <- outer(q >= k_minq, q >= k_minq, "&")
+degree <- function(k, dupl, okq) ifelse(dupl, "DUPLICATE", ifelse(!okq, "low-depth",
+            ifelse(k >= 0.354, "check", ifelse(k >= 0.177, "1st", ifelse(k >= 0.0884, "2nd", ifelse(k >= 0.0442, "3rd", "unrel"))))))
 ut <- which(upper.tri(kin), arr.ind = TRUE)
 pairs <- data.frame(a = smp[ut[, 1]], b = smp[ut[, 2]], batch_a = batch[ut[, 1]], batch_b = batch[ut[, 2]],
                     dp_a = dp[ut[, 1]], dp_b = dp[ut[, 2]], q_a = round(q[ut[, 1]], 3), q_b = round(q[ut[, 2]], 3),
                     n_snps = NB[ut], hethet = HH[ut], ibs0 = I0[ut], ibs0_raw_pct = round(100 * I0[ut] / NB[ut], 3),
                     ibs0_pct = round(100 * I0c[ut] / NB[ut], 3), het_conc = round(conc[ut], 3),
                     kinship_raw = round(kin[ut], 4), kinship = round(kadj[ut], 4), stringsAsFactors = FALSE)
-pairs$degree <- degree(pairs$kinship)
+pairs$degree <- degree(pairs$kinship, Dm[ut], OKq[ut])
 kin <- kadj
 pairs <- pairs[order(-pairs$kinship), ]
 gz <- gzfile(out(".kinship.all_pairs.tsv.gz"), "w"); write.table(pairs, gz, sep = "\t", quote = FALSE, row.names = FALSE); close(gz)
-write.table(pairs[pairs$kinship >= k_rep, ], out(".kinship.related.tsv"), sep = "\t", quote = FALSE, row.names = FALSE)
+rk <- c(DUPLICATE = 1, check = 2, "1st" = 3, "2nd" = 4, "3rd" = 5)
+rel <- pairs[pairs$degree %in% names(rk), ]; rel <- rel[order(rk[rel$degree], -rel$kinship), ]
+write.table(rel, out(".kinship.related.tsv"), sep = "\t", quote = FALSE, row.names = FALSE)
+# Self-check: median corrected kinship should be ~0 (most pairs are unrelated);
+# het_conc between 0.6 and k_dup should be (nearly) empty.
+uo <- OKq[ut]
+cal <- c(paste0("n_pairs_graded=", sum(uo)), paste0("n_pairs_lowdepth=", sum(!uo)),
+         paste0("med_kin_graded=", if (any(uo)) round(median(kadj[ut][uo], na.rm = TRUE), 4) else "NA"),
+         paste0("med_kin_lowdepth=", if (any(!uo)) round(median(kadj[ut][!uo], na.rm = TRUE), 4) else "NA"),
+         paste0("n_conc_gap=", sum(conc[ut] >= 0.6 & conc[ut] < k_dup, na.rm = TRUE)),
+         paste0("n_lowq_samples=", sum(q < k_minq)))
 
 # --- unrelated set: drop, one at a time, the sample with the most 2nd-degree-or-closer
 #     partners still in the set (ties: the lower-depth one) ---
-R <- !is.na(kin) & kin >= k_rel
+R <- Dm | (OKq & !is.na(kin) & kin >= k_rel)        # duplicates + graded 2nd degree or closer
 keep <- rep(TRUE, N)
 repeat {
   idx <- which(keep); cnt <- rowSums(R[idx, idx, drop = FALSE])
@@ -468,16 +501,16 @@ write.table(data.frame(PC = paste0("PC", 1:nk), pct_var = round(ve[1:nk], 2), R2
             out(".pca.eigen.tsv"), sep = "\t", quote = FALSE, row.names = FALSE)
 
 # --- per-sample columns for the main table ---
-kz <- kin; kz[is.na(kz)] <- -Inf
-best <- apply(kz, 1, which.max)
-D <- !is.na(kin) & kin >= 0.354
-dup_of <- vapply(1:N, function(i) if (any(D[i, ])) paste(smp[D[i, ]], collapse = ",") else "-", "")
+kz <- kin; kz[is.na(kz) | !(OKq | Dm)] <- -Inf       # closest relative among pairs that can be graded
+best <- apply(kz, 1, which.max); has <- is.finite(kz[cbind(1:N, best)])
+dup_of <- vapply(1:N, function(i) if (any(Dm[i, ])) paste(smp[Dm[i, ]], collapse = ",") else "-", "")
 jn <- data.frame(sample = smp, het_call_rate = round(q, 3), duplicate_of = dup_of, n_relatives = rowSums(R),
-                 max_kinship = round(kz[cbind(1:N, best)], 4), closest_relative = smp[best], pca_set = pset,
+                 max_kinship = ifelse(has, round(kz[cbind(1:N, best)], 4), NA),
+                 closest_relative = ifelse(has, smp[best], "-"), pca_set = pset,
                  round(pcs[, 1:min(4, nk), drop = FALSE], 5))
 write.table(jn, file.path(qc, ".kin_pca.join.tsv"), sep = "\t", quote = FALSE, row.names = FALSE)
 writeLines(c(paste0("n_kin_snps=", length(pos)), paste0("n_pca_snps=", length(p)),
-             paste0("n_unrelated=", sum(keep)), paste0("n_projected=", sum(!keep))), out(".kin_pca.info"))
+             paste0("n_unrelated=", sum(keep)), paste0("n_projected=", sum(!keep)), cal), out(".kin_pca.info"))
 
 # --- plot: filled = unrelated (PCA built on them), open + name = projected ---
 b <- factor(batch); pal <- rainbow(nlevels(b), v = 0.8); cols <- pal[b]
@@ -496,6 +529,7 @@ legend("center", legend = c(levels(b), "", "unrelated (PCA)", "projected relativ
 invisible(dev.off())
 REOF
     if SQC_PCA_THIN="$PCA_THIN_BP" SQC_PCA_EXCL="$PCA_EXCLUDE" SQC_KIN_REL="$KIN_RELATED" SQC_KIN_REP="$KIN_REPORT" \
+       SQC_KIN_DUP="$KIN_DUP_CONC" SQC_KIN_MINQ="$KIN_MIN_Q" \
        Rscript "$QC/.kin_pca.R" "$QC" "$TAG" "$AUTOSOMES" "$OUT_TSV.tmp"; then kp_ok=true
     else echo "[!]  kinship/PCA failed (R error above) — the table is written without those columns"; fi
   else
