@@ -23,6 +23,12 @@
 #                 missing_pct   % of PASS sites (SNP+indel) with no genotype
 #                 singletons    non-ref alleles seen only in this sample
 #                 nonref        het + hom-alt SNP genotypes
+#                 sing_snv      singleton SNVs (one carrier in the cohort, het)
+#                 pct_CA        % of them that are C>A/G>T — oxidative DNA damage
+#                               (8-oxoG) adds false C>A calls; z_CA flags a sample
+#                               whose share is high for its depth (NA if it has
+#                               < 200 singleton SNVs: too few for a share)
+#                 pct_CT        % C>T/G>A (deamination; also the main germline class)
 #               Low depth changes all of these (fewer hets called, more
 #               missing). So each z_* column compares the sample with its
 #               DEPTH PEERS — the 12 samples closest in depth:
@@ -96,6 +102,7 @@ WATCH_SAMPLES="Q007 Q040"         # flagged in the 2026-10 audit
 WATCH_BATCHES="Lupus_Apr2026"     # SUS20260416035-Lupus_Apr26 (map dir .../LES_JVC/Lupus_Apr2026/<ID>)
 Z_FLAG=3                          # |z vs depth peers| at or above this -> flag
 DEPTH_PEERS=12                    # samples closest in depth used as the reference
+SPEC_MIN_SING=200                 # fewer singleton SNVs than this: no z_CA (share too noisy)
 GENO_MAF="0.05"; GENO_MAXMISS="0.05"; GENO_THIN_BP=20000   # genotype table (kinship)
 PCA_THIN_BP=100000                # PCA uses one SNP per 100 kb of that table
 # Long-range LD regions left out of the PCA (hg38, approximate): MHC,
@@ -131,7 +138,7 @@ while [ $# -gt 0 ]; do
     --worker)    MODE="worker"; TASK="${2:?--worker needs a task index}"; shift 2 ;;
     --out)       OUTPUT_ROOT="${2:?--out needs a directory}"; shift 2 ;;
     --batches)   BATCHES_FILE="${2:?--batches needs a file}"; shift 2 ;;
-    -h|--help)   sed -n '4,85p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)   sed -n '4,90p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *)           echo "[X]  unknown argument: $1  (--help)"; exit 2 ;;
   esac
 done
@@ -146,10 +153,11 @@ N_CHROMS=$(echo "$AUTOSOMES" | wc -w | tr -d ' ')
 in_vcf()   { echo "$VCF_DIR/${TAG}.$1.vqsr.vcf.gz"; }
 stats_of() { echo "$QC/stats/${TAG}.$1.PASS.stats.txt"; }
 geno_of()  { echo "$QC/geno/${TAG}.$1.geno.txt.gz"; }
+spec_of()  { echo "$QC/spectrum/${TAG}.$1.singletons.tsv"; }
 vcf_done() { [[ -s "$1" && -s "$1.tbi" ]]; }
 newer()    { [[ -s "$1" && "$1" -nt "$2" ]]; }     # $1 exists and is newer than $2
 # Done = both outputs exist and are newer than the VCF they came from.
-chrom_done() { local v; v="$(in_vcf "$1")"; newer "$(stats_of "$1")" "$v" && newer "$(geno_of "$1")" "$v"; }
+chrom_done() { local v; v="$(in_vcf "$1")"; newer "$(stats_of "$1")" "$v" && newer "$(geno_of "$1")" "$v" && newer "$(spec_of "$1")" "$v"; }
 chrom_at() { echo "$AUTOSOMES" | tr ' ' '\n' | sed -n "${1}p"; }
 now()      { echo "${EPOCHSECONDS:-$(date +%s)}"; }
 OUT_TSV="$QC/${TAG}.sample_qc.tsv"
@@ -210,13 +218,13 @@ build_sample_batches() {   # $1 = file with the VCF sample names, one per line
 if [[ "$MODE" == worker ]]; then
   load_bcftools
   c="$(chrom_at "$TASK")"; [[ -n "$c" ]] || { echo "<ERROR> no chromosome for task $TASK"; exit 1; }
-  v="$(in_vcf "$c")"; s="$(stats_of "$c")"; g="$(geno_of "$c")"
+  v="$(in_vcf "$c")"; s="$(stats_of "$c")"; g="$(geno_of "$c")"; sp="$(spec_of "$c")"
   vcf_done "$v" || { echo "<ERROR> missing VCF or index: $v"; exit 1; }
-  mkdir -p "$(dirname "$s")" "$(dirname "$g")"
+  mkdir -p "$(dirname "$s")" "$(dirname "$g")" "$(dirname "$sp")"
   t0=$(now)
   echo "<START> $c  $v   (node $(hostname))"
-  # Two passes over the VCF, at the same time (2 CPUs); each skipped if up to date.
-  p1=""; p2=""
+  # Three passes over the VCF, at the same time; each skipped if up to date.
+  p1=""; p2=""; p3=""
   if newer "$s" "$v"; then echo "[SKIP] stats up to date: $s"
   else
     ( set -o pipefail
@@ -240,11 +248,31 @@ if [[ "$MODE" == worker ]]; then
       | gzip -c > "$g.tmp" && mv -f "$g.tmp" "$g" ) &
     p2=$!
   fi
+  # Singleton spectrum: SNVs where exactly one sample carries ALT, as a het.
+  # Counted per sample in 6 classes (strand-collapsed): CA = C>A/G>T (oxidative
+  # damage, 8-oxoG), CT = C>T/G>A (deamination; also the main germline class), ...
+  if newer "$sp" "$v"; then echo "[SKIP] singleton spectrum up to date: $sp"
+  else
+    ( set -o pipefail
+      bcftools view -f PASS -m2 -M2 -v snps -i 'MAC==1' -Ou "$v" \
+      | bcftools query -f '%REF\t%ALT[\t%GT]\n' \
+      | awk -F'\t' -v OFS='\t' -v names="$(bcftools query -l "$v" | paste -sd' ' -)" '
+          BEGIN { split(names, NM, " ")
+                  split("C>A G>T C>G G>C C>T G>A T>A A>T T>C A>G T>G A>C", x, " ")
+                  split("CA CA CG CG CT CT TA TA TC TC TG TG", y, " "); for (i = 1; i <= 12; i++) CL[x[i]] = y[i] }
+          { nc = 0
+            for (i = 3; i <= NF; i++) if (index($i, "1")) { nc++; who = i; if (nc > 1) next }
+            if (nc != 1 || $who !~ /^(0[\/|]1|1[\/|]0)$/ || !(($1 ">" $2) in CL)) next
+            n[NM[who - 2] "\t" CL[$1 ">" $2]]++ }
+          END { for (k in n) print k, n[k] }' > "$sp.tmp" && mv -f "$sp.tmp" "$sp" ) &
+    p3=$!
+  fi
   rc=0
   [[ -z "$p1" ]] || wait "$p1" || rc=1
   [[ -z "$p2" ]] || wait "$p2" || rc=$((rc + 2))
-  if (( rc )); then rm -f "$s.tmp" "$g.tmp"; echo "<ERROR> $c failed (code $rc: 1=stats 2=genotype table 3=both)"; exit 1; fi
-  echo "[i]  PSC rows: $(grep -c '^PSC' "$s")   genotype-table SNPs: $(gzip -dc "$g" | wc -l | tr -d ' ')"
+  [[ -z "$p3" ]] || wait "$p3" || rc=$((rc + 4))
+  if (( rc )); then rm -f "$s.tmp" "$g.tmp" "$sp.tmp"; echo "<ERROR> $c failed (code $rc = sum of 1 stats, 2 genotype table, 4 singleton spectrum)"; exit 1; fi
+  echo "[i]  PSC rows: $(grep -c '^PSC' "$s")   genotype-table SNPs: $(gzip -dc "$g" | wc -l | tr -d ' ')   singleton SNVs: $(awk -F'\t' '{n+=$3} END {print n+0}' "$sp")"
   echo "<SUCCESS> $c  [$(( ($(now) - t0) / 60 )) min]"
   echo "[DONE] $s"
   exit 0
@@ -260,6 +288,7 @@ print_summary() {
   echo
   echo "[i]  Per batch (medians)  ->  $BATCH_TSV"
   column -t -s $'\t' "$BATCH_TSV" | sed 's/^/     /'
+  echo "[i]  pct_CA = C>A/G>T share of each sample's singleton SNVs: DNA damage (oxidation) raises it."
   echo
   awk -F'\t' -v OFS='\t' '
     NR==1 { for (i=1;i<=NF;i++) c[$i]=i
@@ -318,7 +347,7 @@ print_summary() {
 if [[ "$MODE" == aggregate ]]; then
   load_bcftools
   miss=""; for c in $AUTOSOMES; do chrom_done "$c" || miss="$miss $c"; done
-  [[ -z "$miss" ]] || { echo "[X]  stats/genotype table missing or older than the VCF for:$miss  — submit first"; exit 1; }
+  [[ -z "$miss" ]] || { echo "[X]  stats/genotype table/singleton spectrum missing or older than the VCF for:$miss  — submit first"; exit 1; }
   mkdir -p "$QC"
   echo "[&]  ${TAG} per-sample QC — aggregate   ($(date))"
   bcftools query -l "$(in_vcf chr22)" > "$QC/.vcf_samples.txt"
@@ -341,13 +370,16 @@ if [[ "$MODE" == aggregate ]]; then
             print s, n[s], rr[s], ha[s], he[s], ts[s], tv[s], ind[s], (dpn[s] ? dpw[s]/dpn[s] : 0), sg[s], ms[s], ih[s]+0, ia[s]+0 } }
   ' > "$QC/.sums.tsv"
   ns=$(wc -l < "$QC/.sums.tsv" | tr -d ' ')
+  for c in $AUTOSOMES; do cat "$(spec_of "$c")"; done | awk -F'\t' -v OFS='\t' '
+    { n[$1, $2] += $3; t[$1] += $3 }
+    END { for (k in t) print k, t[k], n[k,"CA"]+0, n[k,"CG"]+0, n[k,"CT"]+0, n[k,"TA"]+0, n[k,"TC"]+0, n[k,"TG"]+0 }' > "$QC/.spec.tsv"
   echo "[i]  summed $N_CHROMS chromosomes, $ns samples"
 
   # 2) Metrics + z vs depth peers (the DEPTH_PEERS samples closest in log2 depth).
   #    z = (x - peers' median) / scale, scale = 1.4826 * peers' MAD, floored at a
   #    quarter of the median of all samples' scales (so a tight group does not
   #    give huge z for tiny differences).
-  awk -F'\t' -v OFS='\t' -v zf="$Z_FLAG" -v KP="$DEPTH_PEERS" '
+  awk -F'\t' -v OFS='\t' -v zf="$Z_FLAG" -v KP="$DEPTH_PEERS" -v smin="$SPEC_MIN_SING" '
     function med(a, m,   b, i, j, t) { for (i=1;i<=m;i++) b[i]=a[i]
       for (i=2;i<=m;i++) { t=b[i]; for (j=i-1; j>=1 && b[j]>t; j--) b[j+1]=b[j]; b[j+1]=t }
       return (m % 2) ? b[(m+1)/2] : (b[m/2] + b[m/2+1]) / 2 }
@@ -362,25 +394,31 @@ if [[ "$MODE" == aggregate ]]; then
         LM[i]=md; LS[i]=1.4826*med(ad, kp) }
       for (i=1;i<=N;i++) tmp[i]=LS[i]; fl = 0.25*med(tmp, N)
       for (i=1;i<=N;i++) { sc = (LS[i] > fl) ? LS[i] : fl; Z[k,i] = sc ? (M[k,i]-LM[i])/sc : 0 } }
-    NR==FNR { B[$1]=$2; W[$1]=$3; next }
+    FNR==1 { fi++ }
+    fi==1 { B[$1]=$2; W[$1]=$3; next }
+    fi==2 { SPT[$1]=$2; SCA[$1]=$3; SCT[$1]=$5; next }
     { N++; S[N]=$1; nrec=$2; ha=$4; he=$5; ts=$6; tv=$7; dp=$9; sg=$10; ms=$11
       DP[N]=dp; HE[N]=he; HA[N]=ha; IH[N]=$12; IA[N]=$13; SG[N]=sg
       HH[N]=ha ? he/ha : 0; TT[N]=tv ? ts/tv : 0; MP[N]=nrec ? 100*ms/nrec : 0; NR_[N]=he+ha
       X[N] = (dp > 0) ? log(dp)/log(2) : 0
-      M[1,N]=HH[N]; M[2,N]=TT[N]; M[3,N]=MP[N]; M[4,N]=log(sg+1)/log(10); M[5,N]=NR_[N] }
+      ST[N]=SPT[$1]+0; PCA_[N]=ST[N] ? 100*SCA[$1]/ST[N] : 0; PCT_[N]=ST[N] ? 100*SCT[$1]/ST[N] : 0
+      M[1,N]=HH[N]; M[2,N]=TT[N]; M[3,N]=MP[N]; M[4,N]=log(sg+1)/log(10); M[5,N]=NR_[N]; M[6,N]=PCA_[N] }
     END {
-      split("het_hom titv missing singletons nonref", K, " ")
-      for (k=1;k<=5;k++) peerz(k)
+      split("het_hom titv missing singletons nonref CA", K, " ")
+      for (k=1;k<=6;k++) peerz(k)
       print "sample","batch","watch","mean_dp","nonref","het","hom_alt","het_hom","titv","missing_pct", \
-            "singletons","indel_het","indel_hom","z_het_hom","z_titv","z_missing","z_singletons","z_nonref","n_flags","flags"
+            "singletons","indel_het","indel_hom","sing_snv","pct_CA","pct_CT", \
+            "z_het_hom","z_titv","z_missing","z_singletons","z_nonref","z_CA","n_flags","flags"
       for (i=1;i<=N;i++) {
         f=""; nf=0
-        for (k=1;k<=5;k++) if (Z[k,i] >= zf || Z[k,i] <= -zf) { nf++; f = f (f?";":"") sprintf("%s:%+.1f", K[k], Z[k,i]) }
+        if (ST[i] < smin) Z[6,i] = 0                    # too few singletons for a C>A share
+        for (k=1;k<=6;k++) if (Z[k,i] >= zf || Z[k,i] <= -zf) { nf++; f = f (f?";":"") sprintf("%s:%+.1f", K[k], Z[k,i]) }
         print S[i], (S[i] in B ? B[S[i]] : "?"), (S[i] in W ? W[S[i]] : "-"), sprintf("%.2f", DP[i]), NR_[i], HE[i], HA[i],
               sprintf("%.3f", HH[i]), sprintf("%.3f", TT[i]), sprintf("%.3f", MP[i]), SG[i], IH[i], IA[i],
-              sprintf("%.2f", Z[1,i]), sprintf("%.2f", Z[2,i]), sprintf("%.2f", Z[3,i]), sprintf("%.2f", Z[4,i]), sprintf("%.2f", Z[5,i]),
+              ST[i], sprintf("%.2f", PCA_[i]), sprintf("%.2f", PCT_[i]),
+              sprintf("%.2f", Z[1,i]), sprintf("%.2f", Z[2,i]), sprintf("%.2f", Z[3,i]), sprintf("%.2f", Z[4,i]), sprintf("%.2f", Z[5,i]), (ST[i] < smin ? "NA" : sprintf("%.2f", Z[6,i])),
               nf, (f ? f : "-") } }
-  ' "$SB_TSV" "$QC/.sums.tsv" > "$OUT_TSV.tmp"
+  ' "$SB_TSV" "$QC/.spec.tsv" "$QC/.sums.tsv" > "$OUT_TSV.tmp"
 
   # 3) Kinship + PCA (R, base only). Adds kinship + PC columns when it works.
   rm -f "$KIN_REL_TSV" "$KIN_ALL_TSV" "$KP_INFO" "$QC/${TAG}.pca.tsv" "$QC/${TAG}.pca.eigen.tsv" "$QC/${TAG}.pca.nsnps"
@@ -552,14 +590,14 @@ REOF
       for (i=2;i<=m;i++) { t=b[i]; for (j=i-1; j>=1 && b[j]>t; j--) b[j+1]=b[j]; b[j+1]=t }
       return (m % 2) ? b[(m+1)/2] : (b[m/2] + b[m/2+1]) / 2 }
     NR==1 { for (i=1;i<=NF;i++) c[$i]=i
-            nk = split("mean_dp het_hom titv missing_pct singletons z_het_hom z_titv z_missing z_singletons z_nonref", K, " "); next }
+            nk = split("mean_dp het_hom titv missing_pct singletons pct_CA pct_CT z_het_hom z_titv z_missing z_singletons z_nonref z_CA", K, " "); next }
     { b=$c["batch"]; if (!(b in n)) ob[++nb]=b; n[b]++; fl[b] += ($c["n_flags"] > 0)
       for (k=1;k<=nk;k++) V[b, k, n[b]] = $c[K[k]] }
     END { printf "batch\tn\tn_flagged"; for (k=1;k<=nk;k++) printf "\t%s", K[k]; print ""
           for (j=1;j<=nb;j++) { b=ob[j]; printf "%s\t%d\t%d", b, n[b], fl[b]
             for (k=1;k<=nk;k++) { split("", a); for (i=1;i<=n[b];i++) a[i]=V[b,k,i]; printf "\t%.3f", med(a, n[b]) }
             print "" } }' "$OUT_TSV" | { IFS= read -r h; echo "$h"; sort; } > "$BATCH_TSV"
-  rm -f "$QC/.sums.tsv"
+  rm -f "$QC/.sums.tsv" "$QC/.spec.tsv"
   [[ -d "$QC/pca_geno" ]] && echo "[i]  $QC/pca_geno/ is from the first version (no longer used) — safe to delete."
   chgrp -R "$DATA_GROUP" "$QC" 2>/dev/null || true
   print_summary
@@ -575,8 +613,9 @@ if [[ "$MODE" == status ]]; then
   for c in $AUTOSOMES; do
     v="$(in_vcf "$c")"
     if chrom_done "$c"; then printf '  [DONE]    %s\n' "$c"
-    else printf '  [ ---- ]  %-6s stats %s, genotype table %s\n' "$c" \
-           "$(newer "$(stats_of "$c")" "$v" && echo ok || echo to-do)" "$(newer "$(geno_of "$c")" "$v" && echo ok || echo to-do)"; fi
+    else printf '  [ ---- ]  %-6s stats %s, genotype table %s, singleton spectrum %s\n' "$c" \
+           "$(newer "$(stats_of "$c")" "$v" && echo ok || echo to-do)" "$(newer "$(geno_of "$c")" "$v" && echo ok || echo to-do)" \
+           "$(newer "$(spec_of "$c")" "$v" && echo ok || echo to-do)"; fi
   done
   [[ -s "$OUT_TSV" ]] && echo "  [DONE]    table: $OUT_TSV" || echo "  [ ---- ]  table"
   command -v squeue >/dev/null && squeue -u "$USER" -h -o '%.18i %.40j %.8T %.12M %R' | grep "$JOB_BASE" || true
@@ -613,10 +652,11 @@ if (( ERR == 0 )); then
   echo "$sb" | awk -F'\t' '$2=="?" {n++} END {exit n>0}' || fail "some samples have no batch (shown as ?) — check the map or use --batches"
 fi
 if load_r; then echo "[OK] Rscript: $(command -v Rscript)"; else echo "[!]  Rscript not found after 'module load $R_MODULE' — kinship/PCA would be skipped (the table is still written)"; fi
-ns_todo=0; ng_todo=0
+ns_todo=0; ng_todo=0; nsp_todo=0
 for c in $AUTOSOMES; do v="$(in_vcf "$c")"
-  newer "$(stats_of "$c")" "$v" || ns_todo=$((ns_todo + 1)); newer "$(geno_of "$c")" "$v" || ng_todo=$((ng_todo + 1)); done
-echo "[i]  to (re)do: stats $ns_todo, genotype tables $ng_todo  (of $N_CHROMS chromosomes)"
+  newer "$(stats_of "$c")" "$v" || ns_todo=$((ns_todo + 1)); newer "$(geno_of "$c")" "$v" || ng_todo=$((ng_todo + 1))
+  newer "$(spec_of "$c")" "$v" || nsp_todo=$((nsp_todo + 1)); done
+echo "[i]  to (re)do: stats $ns_todo, genotype tables $ng_todo, singleton spectra $nsp_todo  (of $N_CHROMS chromosomes)"
 echo
 if (( ERR )); then echo "[X]  Check FAILED: $ERR problem(s) above. Nothing submitted."; exit 1; fi
 echo "[OK] ready."
@@ -628,9 +668,9 @@ if command -v squeue >/dev/null && squeue -u "$USER" -h -o '%j' | grep -q "^${JO
   echo "[X]  ${JOB_BASE}-* jobs are already queued/running — wait, or scancel them first."; exit 1
 fi
 if [[ "$MODE" != dry ]]; then
-  mkdir -p "$QC/stats" "$QC/geno" "$LOG_DIR"
-  chgrp "$DATA_GROUP" "$QC" "$QC/stats" "$QC/geno" 2>/dev/null || true
-  chmod g+rwxs "$QC" "$QC/stats" "$QC/geno" 2>/dev/null || true
+  mkdir -p "$QC/stats" "$QC/geno" "$QC/spectrum" "$LOG_DIR"
+  chgrp "$DATA_GROUP" "$QC" "$QC/stats" "$QC/geno" "$QC/spectrum" 2>/dev/null || true
+  chmod g+rwxs "$QC" "$QC/stats" "$QC/geno" "$QC/spectrum" 2>/dev/null || true
 fi
 exclude="$(awk '/^remote:/{r=1;next} /^[^[:space:]]/{r=0} r && $1=="sbatch_exclude:"{gsub(/"/,"",$2); print $2}' "$CONFIG_FILE")"
 common=(--parsable --nodes=1 --ntasks=1 --cpus-per-task=2)
