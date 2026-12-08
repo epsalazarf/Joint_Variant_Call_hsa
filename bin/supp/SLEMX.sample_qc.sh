@@ -119,7 +119,7 @@ load_r() {   # returns 1 if Rscript is still missing
   command -v Rscript >/dev/null
 }
 
-# --- sample -> batch table: sample  batch  watch  source ------------------------
+# --- sample -> batch table: sample  batch  watch  source  map_label -------------
 # From --batches FILE, else from the frozen S04 map (label <TAB> .../<batch>/<ID>/chrom_gvcf).
 # VCF sample names come from the GVCF headers; a label that differs from its
 # header name is matched by reading that sample's chr22 GVCF header.
@@ -146,11 +146,14 @@ build_sample_batches() {   # $1 = file with the VCF sample names, one per line
     done < "$FROZEN_MAP" > "$tmp"
     src="$FROZEN_MAP"
   fi
-  awk -F'\t' -v OFS='\t' -v ws=" $WATCH_SAMPLES " -v wb=" $WATCH_BATCHES " -v src="$src" '
-    NR==FNR { B[$3]=$2; next }
-    { b = ($1 in B) ? B[$1] : "?"
-      w = (index(ws, " " $1 " ") ? "sample" : (index(wb, " " b " ") ? "batch" : "-"))
-      print $1, b, w, src }' "$tmp" "$names"
+  # Watch samples match the VCF name OR the map label, ignoring "_" (Q_040 = Q040).
+  awk -F'\t' -v OFS='\t' -v ws="$WATCH_SAMPLES" -v wb=" $WATCH_BATCHES " -v src="$src" '
+    function nz(x) { gsub(/_/, "", x); return x }
+    BEGIN { n = split(ws, a, " "); for (i = 1; i <= n; i++) WS[nz(a[i])] = 1 }
+    NR==FNR { B[$3]=$2; L[$3]=$1; next }
+    { b = ($1 in B) ? B[$1] : "?"; l = ($1 in L) ? L[$1] : $1
+      w = ((nz($1) in WS) || (nz(l) in WS)) ? "sample" : (index(wb, " " b " ") ? "batch" : "-")
+      print $1, b, w, src, l }' "$tmp" "$names"
   rm -f "$tmp"
 }
 
@@ -320,13 +323,13 @@ layout(matrix(1:3, 1), widths = c(2, 2, 1)); par(mar = c(4, 4, 2, 1))
 for (pr in list(c(1, 2), c(3, 4))) {
   plot(pcs[, pr[1]], pcs[, pr[2]], col = cols, pch = 19, cex = 0.8,
        xlab = sprintf("PC%d (%.1f%%)", pr[1], ve[pr[1]]), ylab = sprintf("PC%d (%.1f%%)", pr[2], ve[pr[2]]))
-  w <- smp %in% strsplit(Sys.getenv("SQC_WATCH"), " ")[[1]]
+  w <- sb$V3[match(smp, sb$V1)] %in% "sample"
   if (any(w)) text(pcs[w, pr[1]], pcs[w, pr[2]], smp[w], pos = 3, cex = 0.6)
 }
 par(mar = c(0, 0, 0, 0)); plot.new(); legend("center", legend = levels(b), col = rainbow(nlevels(b), v = 0.8), pch = 19, cex = 0.9, title = "batch")
 invisible(dev.off())
 REOF
-    if SQC_WATCH="$WATCH_SAMPLES" Rscript "$QC/.pca.R" "$QC" "$TAG" "$AUTOSOMES"; then pca_ok=true
+    if Rscript "$QC/.pca.R" "$QC" "$TAG" "$AUTOSOMES"; then pca_ok=true
     else echo "[!]  PCA failed (R error above) — the table is written without PCs"; fi
   else
     echo "[!]  Rscript not found (module load $R_MODULE) — the table is written without PCs"
@@ -397,7 +400,11 @@ if (( ERR == 0 )); then
   sb="$(build_sample_batches "$tmpn")"; rm -f "$tmpn"
   echo "[i]  samples: $(echo "$sb" | wc -l | tr -d ' ')   batches (from ${BATCHES_FILE:-the S04 map dirs}):"
   echo "$sb" | awk -F'\t' '{n[$2]++; if ($3!="-") w[$2]++} END {for (b in n) printf "       %-28s %4d%s\n", b, n[b], (w[b] ? "   watch " w[b] : "")}' | sort
-  for s in $WATCH_SAMPLES; do echo "$sb" | awk -F'\t' -v s="$s" '$1==s {f=1} END {exit !f}' || echo "[!]  watch sample $s is not in the VCF"; done
+  for s in $WATCH_SAMPLES; do
+    hit="$(echo "$sb" | awk -F'\t' -v s="$s" 'function nz(x) { gsub(/_/, "", x); return x }
+                                              $3=="sample" && (nz($1)==nz(s) || nz($5)==nz(s)) {print $1 " (" $2 ")"; exit}')"
+    if [[ -n "$hit" ]]; then echo "[i]  watch sample $s -> VCF name $hit"; else echo "[!]  watch sample $s is not in the VCF (by VCF name or map label)"; fi
+  done
   for b in $WATCH_BATCHES; do echo "$sb" | awk -F'\t' -v b="$b" '$2==b {f=1} END {exit !f}' || fail "watch batch '$b' matches no sample — fix WATCH_BATCHES (names listed above)"; done
   echo "$sb" | awk -F'\t' '$2=="?" {n++} END {exit n>0}' || fail "some samples have no batch (shown as ?) — check the map or use --batches"
 fi
